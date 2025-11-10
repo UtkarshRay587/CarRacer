@@ -1,0 +1,316 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Third-Person Car Racer</title>
+  <style>
+    :root { --w: 440; --h: 720; }
+    html, body { height: 100%; }
+    body {
+      margin: 0;
+      overflow: hidden;
+      background: radial-gradient(1000px 500px at 50% 20%, #1b1b1b 10%, #0d0d0d 60%, #000 100%);
+      font-family: system-ui, -apple-system, Segoe UI, Roboto, Arial, sans-serif;
+      user-select: none;
+      -webkit-tap-highlight-color: transparent;
+    }
+    canvas {
+      display: block;
+      margin: 0 auto;
+      width: min(100vw, var(--w)*1px);
+      height: auto;
+      aspect-ratio: var(--w) / var(--h);
+      background: linear-gradient(#2b3a66 0 35%, #2a2a2a 35% 100%);
+      box-shadow: 0 20px 60px rgba(0,0,0,.5);
+    }
+    #hud {
+      position: fixed; inset: 0 0 auto 0; height: 64px; display: flex; align-items: center; justify-content: space-between; padding: 10px 16px; pointer-events: none;
+      color: #fff;
+      text-shadow: 0 2px 6px rgba(0,0,0,.7);
+      font-weight: 600;
+    }
+    #restart {
+      position: fixed; right: 16px; top: 16px; padding: 10px 16px; border: 0; border-radius: 10px; background: #e53935; color: #fff; font-weight: 700; cursor: pointer; box-shadow: 0 10px 24px rgba(0,0,0,.4);
+      display: none;
+    }
+    #touchControls { position: fixed; left: 50%; bottom: 20px; transform: translateX(-50%); display: grid; grid-template-columns: 80px 80px 80px; gap: 12px; }
+    .tbtn { width: 80px; height: 80px; border-radius: 14px; border: 0; background: rgba(255,255,255,.08); color: #fff; font-size: 28px; box-shadow: 0 8px 22px rgba(0,0,0,.5); backdrop-filter: blur(6px); }
+    .tbtn:active { transform: scale(.98); }
+    @media (pointer: fine) {
+      #touchControls { display:none; }
+    }
+  </style>
+</head>
+<body>
+  <div id="hud"><div id="score">Score: 0</div><div id="speed">Speed: 0</div></div>
+  <button id="restart">Restart</button>
+  <canvas id="game" width="440" height="720"></canvas>
+  <div id="touchControls">
+    <button class="tbtn" id="left">⟵</button>
+    <button class="tbtn" id="boost">⚡</button>
+    <button class="tbtn" id="right">⟶</button>
+  </div>
+
+  <script>
+  const W = 440, H = 720;
+  const canvas = document.getElementById('game');
+  const ctx = canvas.getContext('2d');
+  const scoreEl = document.getElementById('score');
+  const speedEl = document.getElementById('speed');
+  const restartBtn = document.getElementById('restart');
+
+  // Simple SVG rear-view car image (embedded)
+  const carImg = new Image();
+  carImg.src = `data:image/svg+xml;utf8,
+  <svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 120 160'>
+    <defs>
+      <linearGradient id='g' x1='0' y1='0' x2='0' y2='1'>
+        <stop offset='0' stop-color='%23ff5b5b'/>
+        <stop offset='1' stop-color='%23b10000'/>
+      </linearGradient>
+    </defs>
+    <rect x='10' y='30' width='100' height='100' rx='18' fill='url(%23g)'/>
+    <rect x='22' y='40' width='76' height='25' rx='6' fill='%23000' opacity='.65'/>
+    <rect x='22' y='95' width='76' height='22' rx='6' fill='%23000' opacity='.7'/>
+    <rect x='5' y='60' width='12' height='64' rx='6' fill='%231a1a1a'/>
+    <rect x='103' y='60' width='12' height='64' rx='6' fill='%231a1a1a'/>
+    <rect x='20' y='132' width='80' height='10' rx='5' fill='%23ff0' opacity='.85'/>
+    <rect x='30' y='18' width='60' height='10' rx='4' fill='%23e0e0e0'/>
+  </svg>`;
+
+  const state = {
+    running: true,
+    score: 0,
+    baseSpeed: 6,
+    speed: 6,
+    maxSpeed: 16,
+    lateral: 0,
+    car: { x: 0, y: H-140, w: 80, h: 120 }, // x is lateral world coord (-1..1)
+    key: { left:false, right:false, boost:false },
+    stripes: [],
+    npcs: [],
+  };
+
+  function reset() {
+    state.running = true;
+    state.score = 0;
+    state.speed = state.baseSpeed;
+    state.car.x = 0;
+    state.npcs = [];
+    state.stripes = [];
+    for (let i=0;i<20;i++) state.stripes.push({ z: i*40 });
+    restartBtn.style.display = 'none';
+  }
+
+  // Perspective helpers (very lightweight pseudo-3D)
+  const horizonY = 160; // sky/road horizon
+  const roadWidthNear = 360, roadWidthFar = 80;
+  function roadHalfWidthAtY(y){
+    const t = (y - horizonY) / (H - horizonY); // 0 at horizon, 1 at bottom
+    const w = roadWidthFar + (roadWidthNear-roadWidthFar) * Math.min(Math.max(t,0),1);
+    return w/2;
+  }
+  function laneXToScreen(x, y){
+    const half = roadHalfWidthAtY(y);
+    return W/2 + x * half;
+  }
+
+  function spawnNPC(){
+    // lanes: -1, 0, 1
+    const lane = [-1,0,1][Math.floor(Math.random()*3)];
+    state.npcs.push({ lane, y: horizonY+10, h: 100, w: 70, alive:true, speed: state.speed * (0.6 + Math.random()*0.3) });
+  }
+
+  // Input handling (continuous)
+  function setHeld(id, val){
+    if (id==='left') state.key.left = val;
+    if (id==='right') state.key.right = val;
+    if (id==='boost') state.key.boost = val;
+  }
+  document.addEventListener('keydown', (e)=>{
+    if (e.key==='ArrowLeft' || e.key==='a') setHeld('left', true);
+    if (e.key==='ArrowRight' || e.key==='d') setHeld('right', true);
+    if (e.key===' ' || e.key==='Shift') setHeld('boost', true);
+  });
+  document.addEventListener('keyup', (e)=>{
+    if (e.key==='ArrowLeft' || e.key==='a') setHeld('left', false);
+    if (e.key==='ArrowRight' || e.key==='d') setHeld('right', false);
+    if (e.key===' ' || e.key==='Shift') setHeld('boost', false);
+  });
+
+  // Touch / Pointer controls (hold to move)
+  ['left','right','boost'].forEach(id=>{
+    const el = document.getElementById(id);
+    if (!el) return;
+    const down = ()=> setHeld(id, true);
+    const up = ()=> setHeld(id, false);
+    el.addEventListener('pointerdown', (e)=>{ e.preventDefault(); down(); });
+    el.addEventListener('pointerup', (e)=>{ e.preventDefault(); up(); });
+    el.addEventListener('pointerleave', (e)=>{ e.preventDefault(); up(); });
+    el.addEventListener('pointercancel', (e)=>{ e.preventDefault(); up(); });
+  });
+
+  restartBtn.addEventListener('click', ()=>{ reset(); });
+
+  // Update
+  let last = 0;
+  function tick(ts){
+    const dt = Math.min(32, ts - last) / 16.666; // ~frames
+    last = ts;
+
+    if (state.running){
+      // Speed / boost
+      const target = state.key.boost ? state.maxSpeed : state.baseSpeed;
+      state.speed += (target - state.speed) * 0.05;
+
+      // Lateral movement
+      const steer = (state.key.left? -1:0) + (state.key.right? 1:0);
+      state.lateral += steer * 0.08 * dt;
+      state.lateral *= 0.9; // friction
+      // Convert lateral (-1..1) to screen at car Y
+      const half = roadHalfWidthAtY(state.car.y);
+      const maxX = 0.92;
+      let x = state.car.x + state.lateral * 0.04 * dt * (state.speed/8);
+      x = Math.max(-maxX, Math.min(maxX, x));
+      state.car.x = x;
+
+      // Move stripes toward player
+      state.stripes.forEach(s=> s.z -= state.speed * 2 * dt);
+      while (state.stripes.length && state.stripes[0].z < 0){
+        state.stripes.shift();
+        const lastZ = state.stripes[state.stripes.length-1]?.z ?? 0;
+        state.stripes.push({ z: lastZ + 40 });
+        state.score += 1;
+      }
+
+      // Spawn NPCs
+      if (Math.random() < 0.02 * dt) spawnNPC();
+      // Update NPCs (move toward player)
+      state.npcs.forEach(n=> n.y += state.speed * 3 * dt);
+      state.npcs = state.npcs.filter(n=> n.y < H + 120);
+
+      // Collision check (AABB in screen space at car Y)
+      const carScreenX = laneXToScreen(state.car.x, state.car.y);
+      const carRect = { x: carScreenX - state.car.w/2, y: state.car.y - state.car.h/2, w: state.car.w, h: state.car.h };
+      for (const n of state.npcs){
+        const nx = laneXToScreen(n.lane*0.6, n.y);
+        const nRect = { x: nx - n.w/2, y: n.y - n.h/2, w: n.w, h: n.h };
+        if (carRect.x < nRect.x + nRect.w && carRect.x + carRect.w > nRect.x && carRect.y < nRect.y + nRect.h && carRect.y + carRect.h > nRect.y){
+          state.running = false;
+          restartBtn.style.display = 'block';
+        }
+      }
+
+      // HUD
+      scoreEl.textContent = 'Score: ' + state.score;
+      speedEl.textContent = 'Speed: ' + Math.round(state.speed*10);
+    }
+
+    draw();
+    requestAnimationFrame(tick);
+  }
+
+  // Draw
+  function draw(){
+    ctx.clearRect(0,0,W,H);
+
+    // Sky gradient already in canvas bg; draw mountains for parallax
+    ctx.fillStyle = '#223';
+    ctx.beginPath();
+    ctx.moveTo(0, horizonY+20);
+    ctx.lineTo(80, 100); ctx.lineTo(160, horizonY+20);
+    ctx.lineTo(240, 80); ctx.lineTo(320, horizonY+20);
+    ctx.lineTo(400, 90); ctx.lineTo(W, horizonY+20);
+    ctx.lineTo(W, 0); ctx.lineTo(0,0); ctx.closePath();
+    ctx.fill();
+
+    // Road
+    ctx.fillStyle = '#2a2a2a';
+    const halfBottom = roadHalfWidthAtY(H);
+    const halfTop = roadHalfWidthAtY(horizonY);
+    ctx.beginPath();
+    ctx.moveTo(W/2 - halfTop, horizonY);
+    ctx.lineTo(W/2 + halfTop, horizonY);
+    ctx.lineTo(W/2 + halfBottom, H);
+    ctx.lineTo(W/2 - halfBottom, H);
+    ctx.closePath();
+    ctx.fill();
+
+    // Road edges
+    ctx.strokeStyle = '#d6d6d6';
+    ctx.lineWidth = 4;
+    ctx.beginPath();
+    ctx.moveTo(W/2 - halfTop, horizonY);
+    ctx.lineTo(W/2 - halfBottom, H);
+    ctx.moveTo(W/2 + halfTop, horizonY);
+    ctx.lineTo(W/2 + halfBottom, H);
+    ctx.stroke();
+
+    // Lane center stripes (moving)
+    ctx.strokeStyle = '#fff';
+    ctx.lineWidth = 6;
+    ctx.setLineDash([22, 26]);
+    ctx.lineDashOffset = -(state.stripes[0]?.z || 0);
+    ctx.beginPath();
+    ctx.moveTo(W/2, horizonY);
+    ctx.lineTo(W/2, H);
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    // NPC cars (simple rectangles)
+    for (const n of state.npcs){
+      const nx = laneXToScreen(n.lane*0.6, n.y);
+      // shadow
+      ctx.fillStyle = 'rgba(0,0,0,.35)';
+      ctx.beginPath(); ctx.ellipse(nx, n.y+40, n.w*0.6, 12, 0, 0, Math.PI*2); ctx.fill();
+      // body
+      const grad = ctx.createLinearGradient(nx, n.y-50, nx, n.y+50);
+      grad.addColorStop(0, '#8ec5ff'); grad.addColorStop(1, '#2366a8');
+      ctx.fillStyle = grad;
+      roundRect(ctx, nx-n.w/2, n.y-n.h/2, n.w, n.h, 12); ctx.fill();
+      // window
+      ctx.fillStyle = 'rgba(0,0,0,.5)';
+      roundRect(ctx, nx-n.w*0.35, n.y-n.h*0.2, n.w*0.7, n.h*0.25, 6); ctx.fill();
+    }
+
+    // Player car (with image), drawn last
+    const carX = laneXToScreen(state.car.x, state.car.y);
+    // shadow
+    ctx.fillStyle = 'rgba(0,0,0,.45)';
+    ctx.beginPath(); ctx.ellipse(carX, state.car.y+50, state.car.w*0.7, 16, 0, 0, Math.PI*2); ctx.fill();
+    // image
+    drawImageCentered(carImg, carX, state.car.y, state.car.w, state.car.h);
+
+    if (!state.running){
+      ctx.fillStyle = 'rgba(0,0,0,.55)';
+      ctx.fillRect(0,0,W,H);
+      ctx.fillStyle = '#fff';
+      ctx.font = 'bold 40px system-ui, Arial';
+      ctx.textAlign = 'center';
+      ctx.fillText('Crash! Tap Restart', W/2, H/2);
+    }
+  }
+
+  function drawImageCentered(img, x, y, w, h){
+    const iw = w, ih = h;
+    if (img.complete) ctx.drawImage(img, x - iw/2, y - ih/2, iw, ih);
+    else img.onload = ()=> ctx.drawImage(img, x - iw/2, y - ih/2, iw, ih);
+  }
+
+  function roundRect(ctx, x, y, w, h, r){
+    const rr = Math.min(r, w/2, h/2);
+    ctx.beginPath();
+    ctx.moveTo(x+rr, y);
+    ctx.arcTo(x+w, y, x+w, y+h, rr);
+    ctx.arcTo(x+w, y+h, x, y+h, rr);
+    ctx.arcTo(x, y+h, x, y, rr);
+    ctx.arcTo(x, y, x+w, y, rr);
+    ctx.closePath();
+  }
+
+  reset();
+  requestAnimationFrame(tick);
+  </script>
+</body>
+</html>
